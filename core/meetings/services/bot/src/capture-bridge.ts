@@ -43,6 +43,7 @@ import type { BotRecordingSink } from './recording.js';
 import type { TelemetrySink } from './ports.js';
 import type { RemoteAudioActivityTap } from './aloneness.js';
 import { createTtsPlayback } from './tts-playback.js';
+import { setTelemostMic } from './telemost-mic.js';
 
 /** Float32 PCM → base64 of its little-endian bytes — the EXACT codec wire payload, so a stored
  *  captured-signal.v1 frame round-trips through @vexa/capture-codec (encode→decode→same PCM). */
@@ -1489,12 +1490,19 @@ export interface SpeakController {
 export function createSpeakController(page: Page, inv: Invocation): SpeakController {
   const enabled = !!inv.voiceAgentEnabled;
   const platform = inv.platform;
-  const tts = createTtsPlayback((m) => console.log(`[bot] ${m}`));   // OS-level TTS→tts_sink half
+  const tts = createTtsPlayback((m) => {
+    if (platform !== 'telemost') console.log(`[bot] ${m}`);
+  });   // OS-level TTS→tts_sink half
 
   // Toggle the meeting-UI mic button so the bot is audible only while speaking (production
   // unmutes before speech + auto-mutes after — index.ts:1039–1059). The PulseAudio source
   // (tts_sink → virtual_mic) is the actual audio path and is provided by the VM image.
-  const setMic = async (on: boolean): Promise<void> => {
+  const setMic = async (on: boolean): Promise<boolean> => {
+    if (platform === 'telemost') {
+      const frame = telemostCallFrame(page as any) as unknown as Frame;
+      if (frame === page.mainFrame()) return false;
+      return setTelemostMic(frame, on);
+    }
     // Runs IN THE BROWSER; reach the DOM via globalThis (no DOM types in this Node-typed file).
     await page.evaluate(({ on, platform }) => {
       const doc = (globalThis as any).document;
@@ -1510,16 +1518,32 @@ export function createSpeakController(page: Page, inv: Invocation): SpeakControl
       }
       void on; // toggle is a click; on/off intent is logged by the caller
     }, { on, platform }).catch(() => { /* L4: best-effort UI drive */ });
+    return true;
   };
 
   return {
     async speak(text: string, voice?: string): Promise<void> {
       if (!enabled) { console.error('[bot] speak ignored: voiceAgentEnabled is false'); return; }
-      console.log(`[bot] speak: "${text.slice(0, 60)}"`);
-      await setMic(true);                                     // (a) unmute the meeting-UI mic button
-      // (b) synthesize via the TTS service + stream PCM to tts_sink → virtual_mic (the bot's mic).
-      await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
-      await setMic(false);                                    // (c) re-mute after the tail
+      if (platform === 'telemost') console.log('[bot] speak requested');
+      else console.log(`[bot] speak: "${text.slice(0, 60)}"`);
+      if (platform !== 'telemost') {
+        await setMic(true);
+        await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
+        await setMic(false);
+        return;
+      }
+      if (!await setMic(true)) {
+        tts.stop();
+        await setMic(false);
+        console.error('[bot] speak ignored: microphone state could not be verified');
+        return;
+      }
+      try {
+        await tts.speak(text, voice).catch(() => console.error('[bot] speak: tts failed'));
+      } finally {
+        tts.stop();
+        if (!await setMic(false)) console.error('[bot] microphone mute could not be verified');
+      }
     },
     async stop(): Promise<void> {
       if (!enabled) return;
