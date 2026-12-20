@@ -44,6 +44,7 @@ import type { TelemetrySink } from './ports.js';
 import type { RemoteAudioActivityTap } from './aloneness.js';
 import { createTtsPlayback } from './tts-playback.js';
 import { setTelemostMic } from './telemost-mic.js';
+import { createTelemostSpeakController } from './telemost-speak.js';
 
 /** Float32 PCM → base64 of its little-endian bytes — the EXACT codec wire payload, so a stored
  *  captured-signal.v1 frame round-trips through @vexa/capture-codec (encode→decode→same PCM). */
@@ -1521,34 +1522,27 @@ export function createSpeakController(page: Page, inv: Invocation): SpeakControl
     return true;
   };
 
+  const telemostSpeak = createTelemostSpeakController(setMic, tts, (m) => console.error(`[bot] ${m}`));
   return {
     async speak(text: string, voice?: string): Promise<void> {
       if (!enabled) { console.error('[bot] speak ignored: voiceAgentEnabled is false'); return; }
-      if (platform === 'telemost') console.log('[bot] speak requested');
-      else console.log(`[bot] speak: "${text.slice(0, 60)}"`);
-      if (platform !== 'telemost') {
-        await setMic(true);
-        await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
-        await setMic(false);
+      if (platform === 'telemost') {
+        console.log('[bot] speak requested');
+        await telemostSpeak.speak(text, voice);
         return;
       }
-      if (!await setMic(true)) {
-        tts.stop();
-        await setMic(false);
-        console.error('[bot] speak ignored: microphone state could not be verified');
-        return;
-      }
-      try {
-        await tts.speak(text, voice).catch(() => console.error('[bot] speak: tts failed'));
-      } finally {
-        tts.stop();
-        if (!await setMic(false)) console.error('[bot] microphone mute could not be verified');
-      }
+      console.log(`[bot] speak: "${text.slice(0, 60)}"`);
+      await setMic(true);
+      await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
+      await setMic(false);
     },
     async stop(): Promise<void> {
       if (!enabled) return;
-      tts.stop();                                             // barge-in: kill playback + re-mute tts_sink
-      await setMic(false);
+      if (platform === 'telemost') await telemostSpeak.stop();
+      else {
+        tts.stop();
+        await setMic(false);
+      }
       console.log('[bot] speak_stop');
     },
   };
