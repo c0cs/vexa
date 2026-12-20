@@ -42,12 +42,22 @@ export interface TtsPlayback {
 
 /** Build a TtsPlayback that streams the TTS service's PCM straight to paplay. */
 export function createTtsPlayback(log: (m: string) => void = () => { /* */ }): TtsPlayback {
-  let proc: ChildProcess | null = null;
+  type Flight = {
+    req?: http.ClientRequest;
+    res?: http.IncomingMessage;
+    proc?: ChildProcess;
+    resolve: () => void;
+  };
+  let active: Flight | null = null;
 
   const stop = (): void => {
-    if (proc) {
-      try { proc.stdin?.destroy(); proc.kill('SIGKILL'); } catch { /* */ }
-      proc = null;
+    const previous = active;
+    active = null; // invalidate callbacks before cancelling their resources
+    if (previous) {
+      previous.req?.destroy();
+      previous.res?.destroy();
+      try { previous.proc?.stdin?.destroy(); previous.proc?.kill('SIGKILL'); } catch { /* */ }
+      previous.resolve();
     }
     setTtsMute(true, log);
   };
@@ -66,7 +76,20 @@ export function createTtsPlayback(log: (m: string) => void = () => { /* */ }): T
     const token = process.env.TTS_API_TOKEN?.trim();
     if (token) headers['X-API-Key'] = token;
 
+    // A replacement owns the sink; callbacks from the prior utterance cannot mute it.
+    stop();
     await new Promise<void>((resolve) => {
+      const flight: Flight = { resolve };
+      active = flight;
+      const finish = (): void => {
+        if (active !== flight) return;
+        active = null;
+        if (flight.proc && flight.proc.exitCode === null) {
+          try { flight.proc.stdin?.destroy(); flight.proc.kill('SIGKILL'); } catch { /* */ }
+        }
+        setTtsMute(true, log);
+        resolve();
+      };
       const req = (url.protocol === 'https:' ? https : http).request({
         hostname: url.hostname,
         port: url.port || (url.protocol === 'https:' ? 443 : 80),
@@ -74,21 +97,26 @@ export function createTtsPlayback(log: (m: string) => void = () => { /* */ }): T
         method: 'POST',
         headers,
       }, (res) => {
+        if (active !== flight) { res.destroy(); return; }
+        flight.res = res;
+        res.on('error', () => finish());
+        res.on('aborted', () => finish());
         if (res.statusCode !== 200) {
           let body = ''; res.on('data', (c) => (body += c));
-          res.on('end', () => { log(`[tts] service ${res.statusCode}: ${body.slice(0, 120)}`); resolve(); });
+          res.on('end', () => { if (active === flight) log(`[tts] service ${res.statusCode}: ${body.slice(0, 120)}`); finish(); });
           return;
         }
-        setTtsMute(false, log);                       // open the mic only during playback
+        setTtsMute(false, log);
         const p = spawn('paplay', PAPLAY_ARGS, { stdio: ['pipe', 'pipe', 'pipe'] });
-        proc = p;
-        p.stderr?.on('data', (d: Buffer) => log(`[tts] paplay: ${d.toString().trim()}`));
-        const done = () => { if (proc === p) proc = null; setTtsMute(true, log); resolve(); };
-        p.on('exit', done);
-        p.on('error', (e) => { log(`[tts] paplay error: ${String(e)}`); done(); });
-        res.pipe(p.stdin!);                           // stream PCM straight to the mic sink
+        flight.proc = p;
+        p.stderr?.on('data', (d: Buffer) => { if (active === flight) log(`[tts] paplay: ${d.toString().trim()}`); });
+        p.stdin?.on('error', () => { /* child may exit before the HTTP stream */ });
+        p.on('exit', finish);
+        p.on('error', (e) => { if (active === flight) log(`[tts] paplay error: ${String(e)}`); finish(); });
+        res.pipe(p.stdin!);
       });
-      req.on('error', (e) => { log(`[tts] request error: ${String(e)}`); resolve(); });
+      flight.req = req;
+      req.on('error', (e) => { if (active === flight) log(`[tts] request error: ${String(e)}`); finish(); });
       req.write(postData); req.end();
     });
   };
