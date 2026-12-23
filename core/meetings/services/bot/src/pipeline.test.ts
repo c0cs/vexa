@@ -176,6 +176,28 @@ async function main(): Promise<void> {
     check('no transcriptionModel → default whisper-1 (wire unchanged)', modelParts[1] === 'whisper-1', JSON.stringify(modelParts[1]));
   }
 
+  // ── 4b) VEXA_STT_GLOSSARY precedes the running prompt; unset leaves the wire unchanged. ──
+  {
+    const realFetch = globalThis.fetch, previous = process.env.VEXA_STT_GLOSSARY;
+    const prompts: Array<string | null> = [];
+    (globalThis as any).fetch = async (_url: unknown, init: { body: Buffer }) => {
+      const m = Buffer.from(init.body).toString('utf8').match(/name="prompt"\r\n\r\n([^\r]*)\r\n/);
+      prompts.push(m ? m[1] : null);
+      return new Response(JSON.stringify({ text: '', language: 'en', duration: 0.1, segments: [] }), { status: 200 });
+    };
+    const pcm = new Float32Array(1600).fill(0.05), inv = baseInv({ transcriptionServiceUrl: 'http://stt.test' });
+    delete process.env.VEXA_STT_GLOSSARY;
+    await createTranscribe(inv)(pcm);
+    await createTranscribe(inv)(pcm, 'said before');
+    process.env.VEXA_STT_GLOSSARY = 'Contract Workspace, SAP.';
+    await createTranscribe(inv)(pcm);
+    await createTranscribe(inv)(pcm, 'said before');
+    if (previous === undefined) delete process.env.VEXA_STT_GLOSSARY; else process.env.VEXA_STT_GLOSSARY = previous;
+    (globalThis as any).fetch = realFetch;
+    check('glossary: unset → prompt unchanged', prompts[0] === null && prompts[1] === 'said before', JSON.stringify(prompts));
+    check('glossary: set → before the running prompt', prompts[2] === 'Contract Workspace, SAP.' && prompts[3] === 'Contract Workspace, SAP. said before', JSON.stringify(prompts));
+  }
+
   // ── 5) LEGACY MIXED LANE (Zoom/Jitsi) speaker-label boundary (#890): a turn the lane has NOT
   //     yet attributed publishes under its provisional cluster id (speaker 'seg_N'). At the bot
   //     boundary that must become the stable 'Speaker' label — NEVER the seg_N string as a display

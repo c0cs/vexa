@@ -424,7 +424,9 @@ export function createTranscribe(inv: Invocation): Transcribe {
     model: inv.transcriptionModel ?? undefined,
   });
   const language = inv.language ?? undefined;
-  return (pcm, prompt) => client.transcribe(pcm, language, prompt);
+  // Optional term list (comma-separated) placed before the running prompt to bias spelling.
+  const glossary = process.env.VEXA_STT_GLOSSARY?.trim();
+  return (pcm, prompt) => client.transcribe(pcm, language, glossary ? [glossary, prompt].filter(Boolean).join(' ') : prompt);
 }
 
 /**
